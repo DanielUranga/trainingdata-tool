@@ -27,31 +27,38 @@ bool extract_lichess_comment_score(const char* comment, float& Q) {
   return false;
 }
 
+// Returns the move in the mover's perspective: the same perspective as
+// ChessBoard::GenerateLegalMoves() on the position the move is played from.
 lczero::Move poly_move_to_lc0_move(move_t move, board_t* board) {
-  lczero::BoardSquare from(square_rank(move_from(move)),
-                           square_file(move_from(move)));
-  lczero::BoardSquare to(square_rank(move_to(move)),
-                         square_file(move_to(move)));
-  lczero::Move m(from, to);
+  const lczero::File from_file =
+      lczero::File::FromIdx(square_file(move_from(move)));
+  const lczero::File to_file =
+      lczero::File::FromIdx(square_file(move_to(move)));
+  const lczero::Square from(
+      from_file, lczero::Rank::FromIdx(square_rank(move_from(move))));
+  const lczero::Square to(
+      to_file, lczero::Rank::FromIdx(square_rank(move_to(move))));
 
+  lczero::Move m;
   if (move_is_promote(move)) {
-    lczero::Move::Promotion lookup[5] = {
-        lczero::Move::Promotion::None,   lczero::Move::Promotion::Knight,
-        lczero::Move::Promotion::Bishop, lczero::Move::Promotion::Rook,
-        lczero::Move::Promotion::Queen,
-    };
-    auto prom = lookup[move >> 12];
-    m.SetPromotion(prom);
+    // Polyglot promotion codes: 1 knight, 2 bishop, 3 rook, 4 queen.
+    const lczero::PieceType lookup[5] = {lczero::kKnight, lczero::kKnight,
+                                         lczero::kBishop, lczero::kRook,
+                                         lczero::kQueen};
+    m = lczero::Move::WhitePromotion(from, to, lookup[move >> 12]);
   } else if (move_is_castle(move, board)) {
-    bool is_short_castle =
-        square_file(move_from(move)) < square_file(move_to(move));
-    int file_to = is_short_castle ? 6 : 2;
-    m.SetTo(lczero::BoardSquare(square_rank(move_to(move)), file_to));
-    m.SetCastling();
+    // Polyglot and lc0 both encode castling as "king takes own rook". The rank
+    // is implied (the mover's back rank), so the move is already in the
+    // mover's perspective and must not be flipped.
+    return lczero::Move::WhiteCastling(from_file, to_file);
+  } else if (move_is_en_passant(move, board)) {
+    m = lczero::Move::WhiteEnPassant(from, to);
+  } else {
+    m = lczero::Move::White(from, to);
   }
 
   if (colour_is_black(board->turn)) {
-    m.Mirror();
+    m.Flip();
   }
 
   return m;
@@ -67,8 +74,8 @@ PGNGame::PGNGame(pgn_t* pgn) {
   }
 }
 
-std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
-  std::vector<lczero::V4TrainingData> chunks;
+std::vector<lczero::V6TrainingData> PGNGame::getChunks(Options options) const {
+  std::vector<lczero::V6TrainingData> chunks;
   lczero::ChessBoard starting_board;
   std::string starting_fen =
       std::strlen(this->fen) > 0 ? this->fen : lczero::ChessBoard::kStartposFen;
@@ -110,6 +117,7 @@ std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
   }
 
   char str[256];
+  size_t ply = 0;  // Number of plies played before the current move.
   for (auto pgn_move : this->moves) {
     // Extract move from pgn
     int move = move_from_san(pgn_move.move, board);
@@ -143,14 +151,17 @@ std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
     bool found = false;
     auto legal_moves = position_history.Last().GetBoard().GenerateLegalMoves();
     for (auto legal : legal_moves) {
-      if (legal == lc0_move && legal.castling() == lc0_move.castling()) {
+      if (legal == lc0_move) {
         found = true;
         break;
       }
     }
     if (!found) {
+      // A move lc0 cannot match would put the policy target on an illegal
+      // slot, so stop reading this game here.
       std::cout << "Move not found: " << pgn_move.move << " "
                 << square_file(move_to(move)) << std::endl;
+      break;
     }
 
     // Extract SF scores and convert to win probability
@@ -172,8 +183,9 @@ std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
 
     if (!(bad_move && options.lichess_mode)) {
       // Generate training data
-      lczero::V4TrainingData chunk = get_v4_training_data(
-          game_result, position_history, lc0_move, legal_moves, Q);
+      lczero::V6TrainingData chunk = get_v6_training_data(
+          game_result, position_history, lc0_move, legal_moves, Q,
+          static_cast<float>(this->moves.size() - ply));
       chunks.push_back(chunk);
       if (options.verbose) {
         std::string result;
@@ -191,7 +203,11 @@ std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
             result = "???";
             break;
         }
-        std::cout << "Write chunk: [" << lc0_move.as_string() << ", " << result
+        lczero::Move shown = lc0_move;
+        if (position_history.Last().IsBlackToMove() && !shown.is_castling()) {
+          shown.Flip();  // Print the move from White's side of the board.
+        }
+        std::cout << "Write chunk: [" << shown.ToString(false) << ", " << result
                   << ", " << Q << "]\n";
       }
     }
@@ -199,6 +215,7 @@ std::vector<lczero::V4TrainingData> PGNGame::getChunks(Options options) const {
     // Execute move
     position_history.Append(lc0_move);
     move_do(board, move);
+    ++ply;
   }
 
   if (options.verbose) {

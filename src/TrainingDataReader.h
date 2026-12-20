@@ -2,16 +2,17 @@
 #define TRAININGDATA_TOOL_TRAININGDATAREADER_H
 
 #include <optional>
+#include <string>
 #include <vector>
 #include <zlib.h>
 
-#include "neural/writer.h"
+#include "trainingdata/trainingdata_v6.h"
 
 class TrainingDataReader {
 public:
   TrainingDataReader(const std::string &in_directory);
   virtual ~TrainingDataReader();
-  std::optional<lczero::V4TrainingData> ReadChunk();
+  std::optional<lczero::V6TrainingData> ReadChunk();
 
 private:
   gzFile getCurrentFile();
@@ -20,4 +21,4 @@ private:
   gzFile file;
 };
 
-#endif
+#endif
